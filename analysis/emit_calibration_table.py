@@ -1,10 +1,9 @@
-"""STALE: the paper's tab:calibration caption has been corrected by hand since
-this emitter last matched it. The paper says the offset is held to a floor the
-vector was not, labels the threshold column an oracle diagnostic, names the AUROC
-"entity-averaged", and carries the script-gap ranking difference. Splicing this
-script's output over the paper would revert all four. Update this file to match
-the paper before using it again."""
-
+# STALE: the paper's tab:calibration caption has been corrected by hand since
+# this emitter last matched it. The paper says the offset is held to a floor the
+# vector was not, labels the threshold column an oracle diagnostic, names the AUROC
+# "entity-averaged", and carries the script-gap ranking difference. Splicing this
+# script's output over the paper would revert all four. Update this file to match
+# the paper before using it again.
 """Emit the calibration table.
 
     python analysis/emit_calibration_table.py > calibration_table.tex

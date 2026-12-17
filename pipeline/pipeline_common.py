@@ -26,6 +26,56 @@ import pandas as pd
 SEED = 20260813
 MAX_LENGTH = 384
 
+# Float32 readout (PROTOCOL_2026-11-04.md, section 2). With PAPERB_FP32_READOUT=1 every A/B margin
+# (score_prompt_frame, fixed_yes_margin and so patch_margin and add_vector_margin) is read with the
+# final norm and the two unembedding rows in float32; the residual stream is the model's own
+# bfloat16 computation. Off by default, so every frozen run reproduces unchanged.
+FP32_READOUT = os.environ.get("PAPERB_FP32_READOUT", "") == "1"
+# Whole model in float32 (added 2026-11-29 after the kernel check: stage 22/23's eager attention
+# path is far from float32 in bfloat16). With PAPERB_FP32_MODEL=1 the weights load as float32,
+# exactly as analysis/kernel_check.py loads its reference. Off by default. Use a separate run
+# folder, since stage outputs keep their usual names.
+FP32_MODEL = os.environ.get("PAPERB_FP32_MODEL", "") == "1"
+
+# Pinned chat-template date (added 2026-11-29). Mistral-Small-24B-Instruct-2501's chat template
+# writes a default system prompt containing "The current date is <today>" (and yesterday), so its
+# prompts change with the day a run happens. PAPERB_CHAT_DATE=YYYY-MM-DD makes the template see
+# that date instead. Off by default (unchanged behaviour). Qwen's template has no date.
+CHAT_DATE = os.environ.get("PAPERB_CHAT_DATE", "")
+
+
+def _pin_chat_date(date_text: str) -> None:
+    import datetime as _dt
+    import types
+
+    import transformers.utils.chat_template_utils as ctu
+
+    y, m, d = (int(x) for x in date_text.split("-"))
+
+    class _Pinned(_dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(y, m, d, 12, 0, 0, tzinfo=tz)
+
+        @classmethod
+        def today(cls):
+            return cls(y, m, d, 12, 0, 0)
+
+    current = getattr(ctu, "datetime", None)
+    if isinstance(current, type):                       # "from datetime import datetime"
+        ctu.datetime = _Pinned
+    elif isinstance(current, types.ModuleType):         # "import datetime"
+        proxy = types.ModuleType("datetime")
+        proxy.__dict__.update(current.__dict__)
+        proxy.datetime = _Pinned
+        ctu.datetime = proxy
+    else:
+        raise RuntimeError("PAPERB_CHAT_DATE: transformers' chat template has no datetime to pin")
+
+
+if CHAT_DATE:
+    _pin_chat_date(CHAT_DATE)
+
 CONDITIONS = {
     "DEVDEV": ("dev", "dev"),
     "DEVLAT": ("dev", "lat"),
@@ -206,6 +256,21 @@ MODEL_SPECS = {
         batch_size=8,
         chat_kwargs={"enable_thinking": False},
     ),
+    # Scale screen (2026-11-05): same generation as the main model, 32B. Runs in multi-lingual.
+    "qwen32": ModelSpec(
+        key="qwen32",
+        model_id="Qwen/Qwen2.5-32B-Instruct",
+        revision="5ede1c97bbab6ce5cda5812749b4c0bdf79b18dd",
+        batch_size=8,
+    ),
+    # Newer-model screen (2026-11-05). Needs transformers >= 4.51; run from the ml-qwen3 env.
+    "qwen3": ModelSpec(
+        key="qwen3",
+        model_id="Qwen/Qwen3-8B",
+        revision="b968826d9c46dd6066d109eabc6255188de91218",
+        batch_size=24,
+        chat_kwargs={"enable_thinking": False},
+    ),
 }
 
 # The layer bands used throughout were fixed on Qwen2.5-7B-Instruct, which has 28
@@ -276,6 +341,9 @@ def _log_invocation(paths: dict) -> None:
             "cwd": str(Path.cwd()),
             "python": sys.version.split()[0],
             "code_sha256_16": code,
+            "fp32_readout": FP32_READOUT,
+            "fp32_model": FP32_MODEL,
+            "chat_date": CHAT_DATE,
         }
         with (paths["logs"] / "invocations.jsonl").open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")
@@ -477,7 +545,7 @@ def load_model_and_tokenizer(model_key: str, batch_size: int | None = None):
     model = AutoModelForCausalLM.from_pretrained(
         spec.model_id,
         revision=spec.revision,
-        torch_dtype=torch.bfloat16,
+        torch_dtype=torch.float32 if FP32_MODEL else torch.bfloat16,
         device_map="auto",
         low_cpu_mem_usage=True,
     )
@@ -492,7 +560,8 @@ def load_model_and_tokenizer(model_key: str, batch_size: int | None = None):
         "torch_version": torch.__version__,
         "transformers_version": transformers.__version__,
         "gpu": torch.cuda.get_device_name(0),
-        "dtype": "bfloat16",
+        "dtype": "float32" if FP32_MODEL else "bfloat16",
+        "readout_dtype": "float32" if FP32_READOUT else "bfloat16",
         "n_layers": len(layers),
         "d_model": int(model.config.hidden_size),
         "batch_size": effective_batch,
@@ -588,6 +657,66 @@ def semantic_token_positions(tokenizer, prompt: str, a_text: str, b_text: str) -
     return positions
 
 
+def _last_ab_logits(model, encoded, a_id: int, b_id: int):
+    """Logits of the two answer tokens at the last position, one value per batch row.
+
+    Default: the model's own logits (bfloat16 lm_head, then cast), exactly as before.
+    PAPERB_FP32_READOUT=1: the input to the final norm is captured and the norm and the two
+    unembedding rows are applied in float32 (as tacl_common.fp32_readout_margin, batched).
+    Prompts are left-padded, so position -1 is every row's last real token.
+    """
+    import torch
+
+    if not FP32_READOUT:
+        with torch.inference_mode():
+            logits = model(**encoded, use_cache=False).logits[:, -1, :].float()
+        return logits[:, a_id], logits[:, b_id]
+    with torch.inference_mode():
+        logits = _fp32_ab_logits(model, encoded, a_id, b_id)
+    return logits[:, 0], logits[:, 1]
+
+
+def _fp32_ab_logits(model, encoded, a_id: int, b_id: int):
+    """[batch, 2] float32 logits of the two answer tokens at the last position. Runs the
+    model body once; gradients follow the caller's context (inference_mode, no_grad or
+    enable_grad)."""
+    import torch
+
+    norm = model.model.norm
+    captured = {}
+    handle = norm.register_forward_hook(lambda m, i, o: captured.__setitem__("x", i[0][:, -1]))
+    try:
+        model.model(**encoded, use_cache=False)
+    finally:
+        handle.remove()
+    x = captured["x"].float()
+    eps = getattr(norm, "variance_epsilon", getattr(norm, "eps", 1e-6))
+    w = norm.weight.float()
+    if "gemma" in type(norm).__name__.lower():
+        w = 1.0 + w
+    h = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps) * w
+    head = model.get_output_embeddings()
+    rows = head.weight[[a_id, b_id]].float()
+    logits = h @ rows.T
+    if getattr(head, "bias", None) is not None:
+        logits = logits + head.bias[[a_id, b_id]].float()
+    cap = getattr(model.config, "final_logit_softcapping", None)
+    if cap:
+        logits = torch.tanh(logits / cap) * cap
+    return logits
+
+
+def ab_margin_tensor(model, encoded, a_id: int, b_id: int):
+    """logit(A) - logit(B) at the last position of a single prompt, as a tensor that keeps the
+    graph when the caller enables gradients (stage 14's margin_with_grad). Float32 readout
+    when PAPERB_FP32_READOUT=1; otherwise exactly the previous computation."""
+    if not FP32_READOUT:
+        logits = model(**encoded, use_cache=False).logits[0, -1].float()
+        return logits[a_id] - logits[b_id]
+    logits = _fp32_ab_logits(model, encoded, a_id, b_id)
+    return logits[0, 0] - logits[0, 1]
+
+
 def score_prompt_frame(
     model,
     tokenizer,
@@ -619,10 +748,10 @@ def score_prompt_frame(
             truncation=True,
             max_length=MAX_LENGTH,
         ).to(device)
-        with torch.inference_mode():
-            logits = model(**encoded, use_cache=False).logits[:, -1, :].float()
-        logit_a = logits[:, a_id].detach().cpu().numpy()
-        logit_b = logits[:, b_id].detach().cpu().numpy()
+        logits_a, logits_b = _last_ab_logits(model, encoded, a_id, b_id)
+        logit_a = logits_a.detach().cpu().numpy()
+        logit_b = logits_b.detach().cpu().numpy()
+        logits = (logits_a, logits_b)
         yes_is_a = chunk["yes_letter"].to_numpy() == "A"
         margin = np.where(yes_is_a, logit_a - logit_b, logit_b - logit_a)
         chunk["logit_a"] = logit_a
@@ -655,10 +784,9 @@ def fixed_yes_margin(model, tokenizer, device, prompt: str) -> float:
         truncation=True,
         max_length=MAX_LENGTH,
     ).to(device)
-    with torch.inference_mode():
-        logits = model(**encoded, use_cache=False).logits[0, -1].float()
-    value = float((logits[a_id] - logits[b_id]).item())
-    del encoded, logits
+    logits_a, logits_b = _last_ab_logits(model, encoded, a_id, b_id)
+    value = float((logits_a[0] - logits_b[0]).item())
+    del encoded, logits_a, logits_b
     return value
 
 

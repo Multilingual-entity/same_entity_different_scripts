@@ -71,6 +71,7 @@ import pandas as pd
 
 from pipeline_common import (
     PromptBuilder,
+    ab_margin_tensor,
     add_common_args,
     append_records,
     capture_prompt_states,
@@ -245,10 +246,25 @@ class StateSource:
             return np.asarray(self.cached[row, layer, E2], dtype=np.float32)
         key = (fid, context, condition, truth, paraphrase)
         if key not in self.live:
-            arr, _ = capture_prompt_states(self.model, self.tokenizer, self.device,
-                                           self.prompt(fid, context, condition, truth, paraphrase))
+            # A live capture must see the unpatched model. Callers often build the donor
+            # while a SubspacePatch is still set from the previous example; its position
+            # then indexes this prompt (IndexError if the prompt is shorter, a silently
+            # edited state if the position falls on E2). Switch every patch off here and
+            # restore it afterwards. (Fix 2026-11-29.)
+            saved = [(p, p.position, p.donor, p.U, p.full, p.coeff) for p in _PATCHES]
+            for p in _PATCHES:
+                p.position = None
+            try:
+                arr, _ = capture_prompt_states(self.model, self.tokenizer, self.device,
+                                               self.prompt(fid, context, condition, truth, paraphrase))
+            finally:
+                for p, *state in saved:
+                    p.position, p.donor, p.U, p.full, p.coeff = state
             self.live[key] = arr[:, E2, :].astype(np.float32)  # [layers, d]
         return self.live[key][layer]
+
+
+_PATCHES: list = []   # live SubspacePatch hooks, switched off during live captures
 
 
 class SubspacePatch:
@@ -259,6 +275,7 @@ class SubspacePatch:
         self.block = get_layers(model)[layer]
         self.handle = self.block.register_forward_hook(self)
         self.off()
+        _PATCHES.append(self)
 
     def off(self):
         """Disable the hook. Called between every measurement so that a mode set for
@@ -305,6 +322,8 @@ class SubspacePatch:
 
     def remove(self):
         self.handle.remove()
+        if self in _PATCHES:
+            _PATCHES.remove(self)
 
 
 def torch_cat_replace(hidden, position: int, new):
@@ -329,8 +348,9 @@ def margin_with_grad(model, tokenizer, device, prompt: str, grad: bool):
                         truncation=True, max_length=MAX_LENGTH).to(device)
     ctx = torch.enable_grad() if grad else torch.no_grad()
     with ctx:
-        logits = model(**encoded, use_cache=False).logits[0, -1].float()
-        return logits[a_id] - logits[b_id]
+        # Float32 readout under PAPERB_FP32_READOUT=1 (pipeline_common.ab_margin_tensor);
+        # unchanged otherwise.
+        return ab_margin_tensor(model, encoded, a_id, b_id)
 
 
 # --------------------------------------------------------------------------------

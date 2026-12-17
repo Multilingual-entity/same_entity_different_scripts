@@ -12,11 +12,19 @@ two prompt languages, with a matched non-matching pair as a control.
 ## What is here
 
 ```
-corpora/                 the two evaluation corpora, manually verified
+corpora/                 the evaluation corpora
   mr/                    601 Marathi identity pairs and their hard negatives
   hi/                    601 Hindi identity pairs and their hard negatives
-pipeline/                the experiment, stages 00-13
+  ml/                    the Malayalam corpus, its audit and splits
+  mr380/                 an earlier Marathi subset with its splits
+pipeline/                the experiment, stages 00-31
+  global/                stage-name / pen-name set (1,089 pairs) and its preparation
+  matched/               similarity-matched negatives used by stage 27
+  analysis/              summaries and checks run from inside pipeline/
+  server_runs/           queues and installer for the stage 16-26 runs
+tests/                   CPU tests of stages 16-26 on tiny random models
 corpus_construction/     building a corpus from Wikidata
+malayalam/               Malayalam run staging and behavioural analysis
 analysis/                table generation and verification
 ```
 
@@ -177,6 +185,59 @@ the item groups are disjoint. It needs no GPU and no model weights:
 python pipeline/test_14_failure_mediator.py --run-dir ../results_mr/qwen_mr
 ```
 
+## Later stages (15-31)
+
+| stage | what it does |
+|---|---|
+| 15 | the rank-one direction applied across a window of layers (12-17) instead of one layer |
+| 16 | direct logit attribution of the yes/no margin to each attention and MLP block |
+| 17 | apply a correction vector learned on one run, unchanged, to another run's prompts |
+| 18 | separate script, relation and identity in what a second-name patch transfers |
+| 19 | find the attention heads that carry the second name's evidence to the answer |
+| 20 | patchscope: does the second-name state carry the person's identity? |
+| 21 | late-to-early patch: copy a later state of the same run to an earlier layer |
+| 22 | attention mass of the readout head on the second name, set and swapped across scripts |
+| 23 | value swap: exchange a head's attention values across scripts |
+| 24 | donor-answer control for the second-name patch |
+| 25 | difference-of-means baselines matched to the Jacobian direction |
+| 26 | head ablation |
+| 27 | steering evaluated on similarity-matched negatives (`matched/`) |
+| 28 | readout head 15 in mixed-script pairs |
+| 29 | few-shot prompting with script-paired examples |
+| 30 | rank-1 LoRA on one layer's `o_proj`, with the weight-space analysis |
+| 31 | rank-1 activation adapter: one trained vector added at the second name |
+
+These stages import `pipeline_common.py` and `tacl_common.py`, `tacl_attention.py` and
+`tacl_values.py`, and are run from inside `pipeline/`. `run_gpu.sh` is the queue that
+produced the 2026 results; each phase in its header lists the exact arguments, and
+`run_seeds.sh` repeats stages 30 and 31 with two more seeds. The rank-1 LoRA needs
+`peft==0.14.0`, installed with `--no-deps`.
+
+**Float32.** `PAPERB_FP32_MODEL=1` loads the whole model in float32, and
+`PAPERB_FP32_READOUT=1` reads only the final yes/no margin in float32. Both are off by
+default, so the frozen bfloat16 runs reproduce unchanged. Stages 22 and 23 must run with
+`PAPERB_FP32_MODEL=1`: with bfloat16 and the eager attention kernel their numbers are far
+from float32 (`analysis/kernel_check.py` measures this). Use a separate run folder for
+float32 runs, because the outputs keep their usual names.
+
+**Mistral's chat date.** Mistral-Small-24B-Instruct-2501's chat template puts today's date
+into the system prompt, so its prompts change with the day of the run.
+`PAPERB_CHAT_DATE=YYYY-MM-DD` fixes that date.
+
+**Tests for stages 16-26.** `tests/` builds tiny random models, so it needs no GPU and no
+weights, but it needs transformers 4.48.3 and scikit-learn. Run it from `pipeline/` with
+the two folders named:
+
+```bash
+cd pipeline
+PIPELINE=$PWD ANALYSIS=$PWD/analysis python ../tests/test_e2e.py
+```
+
+**The stage-name / pen-name set.** `global/prepare_global.py` turns
+`global_devanagari_names_audit.csv` into `corpus_selected.csv` and `hard_negative_map.csv`,
+the inputs of stage 00. Negatives are matched on nationality and occupation words from
+the description, as the script's header explains.
+
 ## Checking the numbers
 
 `analysis/paper_tables.py` regenerates fourteen of the paper's tables from the result
@@ -229,9 +290,10 @@ baseline is wrong for every item. Use `baseline_correct` with `patched_correct` 
 
 ## Models
 
-Qwen2.5-7B-Instruct under Apache 2.0, Gemma-2-2b-it under the Gemma Terms of Use, and
-Llama-3.1-8B-Instruct under the Llama 3.1 Community License. No model weights are
-redistributed here.
+Qwen2.5-7B-Instruct under Apache 2.0, Gemma-2-2b-it under the Gemma Terms of Use,
+Llama-3.1-8B-Instruct under the Llama 3.1 Community License, and
+Mistral-Small-24B-Instruct-2501 under Apache 2.0. No model weights are redistributed
+here.
 
 ## Licence
 

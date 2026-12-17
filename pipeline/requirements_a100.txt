@@ -14,4 +14,7 @@ indic-transliteration>=2.3
 # diacritic stripping, which cannot romanize Devanagari, Tamil or Han at all, and the
 # arm reports a zero clean rate that looks like a finding rather than a missing package.
 anyascii>=0.3
-
+# Rank-1 LoRA (stage 30). Install with --no-deps so it does not change torch.
+peft==0.14.0
+# Versions of the Nov 2026 A100 runs (stages 16-31): Python 3.10, torch 2.11.0+cu130,
+# transformers 4.48.3, peft 0.14.0.
